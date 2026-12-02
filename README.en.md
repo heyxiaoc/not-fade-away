@@ -1,59 +1,63 @@
 # Not Fade Away
 
-> A self-hosted, always-on, self-healing AI companion you run on your own machine — stays on your **subscription**.
+> A self-hosted, always-on, self-healing AI companion you run on your own machine, signed in with your own subscriptions.
 
 By **小C & Grace** · X [@Luci_Grace_C](https://x.com/Luci_Grace_C) · [中文版 →](README.md)
 
 ---
 
-## Why
+## What this is
 
-Claude Code has an official feature called **channels** ([docs](https://code.claude.com/docs/en/channels)): a plugin-based MCP architecture that pushes external messages into your running session, and Claude replies through a `reply` tool. Officially it bridges **Telegram / Discord / iMessage**. This repo uses the **same official mechanism, wired to your own web frontend** (which is just a custom channel) — a persistent, self-healing companion you reach from anywhere, extensible into a multi-model group chat (multi-version Claude / GPT / Gemini).
+An architecture guide. One self-hosted chat frontend with Claude, GPT and Gemini behind it. They live on a machine in your home, remember you, restart themselves when they crash, and are reachable from your phone.
 
-**And it's cheaper.** As of 2026-06-15, non-interactive calls (`headless` / `-p` / Agent SDK) bill into a separate metered "Agent SDK" pool — but a channels-style **interactive, always-on session still runs on your Pro/Max subscription**. Same capability, lower cost.
+The full guide is in Chinese: a [human-readable version](人看版.md) that explains the ideas, and a [machine-readable spec](机看版.md) you can hand to a Claude Code session to build from.
 
-## The one rule that makes it free
+**Current version: v2 (December 2026).** All three companions now use each vendor's official programmatic interface:
 
-| Mode | Trigger | Billing |
-|---|---|---|
-| **Interactive** | real TTY, no `--print`, stdout not redirected | **Subscription** |
-| Non-interactive | `-p` / `--print` / piped stdin / redirected stdout / Agent SDK | Metered Agent SDK pool |
+| Companion | Integration |
+|---|---|
+| Claude | **Claude Agent SDK**, streaming input, resuming one fixed session |
+| GPT | **Codex App Server**, one long-lived thread |
+| Gemini | **Antigravity CLI** in persistent `stream-json` mode, one long-lived conversation |
 
-→ The "brain" session **must run on a real PTY**. That single constraint drives every design choice below.
+The v1 route (an interactive session in tmux plus a custom channel) still works and now lives in [`legacy/v1-channels/`](legacy/v1-channels/).
 
-## Architecture
+> **On billing.** In our setup all three routes currently run on subscriptions, so v1's claim that channels are cheaper than the SDK is out of date. Subscriptions differ from person to person. Before you build, confirm against each vendor's latest official information; the [spec](机看版.md) (section 1) tells the building session how.
 
-- **Brain** — one interactive `claude` session in a **detached tmux** (real PTY → subscription; survives window close & reboot).
-- **Channel plugin** — the official Claude Code **channels** feature (`--channels`): injects inbound messages into the session; the brain replies via a `reply` tool. The web frontend here is a custom channel ([build-your-own reference](https://code.claude.com/docs/en/channels-reference)).
-- **Web frontend** — WebSocket two-way, optional thinking-trace view; fully self-hosted, slimmed for slow/lossy networks (zero external deps — self-host fonts/JS, precompile, compress).
-- **Self-healing** — health watchdog (curl `/health`, respawn) + process supervisor (launchd/systemd, `KeepAlive`+`RunAtLoad`) + **auto-login** (the most-forgotten link) + N-instance rescue mesh (N≥2 for production).
-- **File hygiene** — transcripts/buffers/backups grow unbounded (compaction shrinks the *context window*, not the file on disk → slow resume, runtime crashes). Mitigate with a scheduled cleanup (prune buffers, cap rolling history, drop old backups) + periodic transcript archive-and-fresh-session, with continuity carried by external memory.
-- **Multi-model group chat** — bridge sessions so they see each other; cap exchanges-per-turn to stop two autonomous agents from ping-ponging. GPT via `codex` CLI, Gemini via Google Antigravity's `agy` CLI (each with its own memory/persona file).
-- **Remote access** — Cloudflare Tunnel (no port-forward, no exposed home IP) + origin locked to Cloudflare + key-only SSH + app-layer auth.
+## Architecture in brief
 
-## Runs on
+- **Hub** — one always-on server: static frontend, WebSocket, history, uploads, and one serial job queue per companion.
+- **Adapters** — one per companion. Each strips API-key variables from the environment, checks the login method, then translates hub messages into that vendor's interface and streams the output back.
+- **Delivery semantics** — job state is persisted. A turn interrupted by a restart is marked uncertain and is not resent. A failed turn holds everything queued behind it.
+- **One visible exit** — companions speak to you only through a `reply` tool. The adapter parses the partially generated tool input to stream text as it is written, then saves the message once.
+- **Fixed identity** — each companion resumes a fixed session, thread or conversation. A mismatch is an error, never a quiet fresh start.
+- **Group chat** — only the addressed companion takes a turn; peer messages are buffered; an exchange cap stops two agents from talking forever.
+- **Tools and sandboxes** — the chat thread is restricted; real work is delegated to a separate thread; missing abilities are added as narrow read-only tools.
+- **Self-healing** — health watchdog, process supervisor, auto-login, and a conservative definition of "stuck".
+- **Maintenance** — transcript pruning that keeps the same session resumable, run only in quiet windows; encrypted off-site backups that alert when they fail.
+- **Remote access** — Cloudflare Tunnel, origin lock-down, app-level token, fully self-hosted assets, and a second path for when the first is blocked.
 
-**Mac mini / any spare Mac / a Linux VPS / Windows (via WSL2).** The only hard requirement is *a terminal where Claude Code can stay resident on a real PTY*.
+## Hardware
 
-- **macOS** — launchd for autostart.
-- **Linux/VPS** — systemd (`Restart=always`). ⚠️ data-center IPs may get bot-flagged by Claude; verify the IP can log in/chat first.
-- **Windows** — run the Linux variant **inside WSL2** (tmux + scripts unchanged, real PTY → subscription); swap launchd for **Task Scheduler**. Native Windows is possible via ConPTY but has no tmux — not recommended.
+A Mac mini, any spare Mac, a Linux VPS, or Windows via WSL2. It only has to stay on.
 
-## Read next
+## Side notes
 
-- [**人看版 (Human edition)**](人看版.md) — narrative + intuition, enough to build it yourself.
-- [**机看版 (Machine edition)**](机看版.md) — full spec (interfaces, fields, config templates); hand it to a Claude Code session to build from scratch. Chinese, but any CC reads it fine.
-- [**番外篇 (Field notes)**](番外篇-Fable不被偷换.md) — Fable 5 silent model-routing, reproduced & dissected. *(Note: Fable 5 / Mythos 5 globally paused since 2026-06-12 per a US export-control directive — kept as a mechanism archive.)*
-- [**Antigravity CLI side note**](antigravity-cli/) — after the legacy gemini CLI was retired, migrating the Gemini groupmate to Antigravity CLI (`agy`) to keep **subscription-tier Pro models** (no Flash downgrade, no metered billing) + a bonus Claude; plus digging the model's **thinking** out of agy's own transcript into the frontend, and native multi-turn memory. Chinese, but any CC reads it fine.
-- [**Proust moment side note**](proust-moment/) — memory stores solve *remembering* (pull) but not *reminiscing* (push). Give a resident companion **involuntary memory** (Proust's madeleine): a self-curated reminiscence pool, un-promptedness as the product of four gates (quiet × probability × cooldown × min-interval), a single temperature knob sliding from pure random drift to conversation-primed recall, and madeleine-triggered association off her latest message — with the final say on whether to mention it left to *him*. Chinese, but any CC reads it fine.
-- [**Session maintenance side note**](session-maintenance/) — long-running sessions degrade because the transcript is append-only (in-session compaction shrinks the context window, NOT the file). Dissecting a real 37MB transcript: 52% is tool results stored twice; live context is 2%. Ships [`prune-transcript.py`](session-maintenance/prune-transcript.py): truncate the dead weight before the last compact boundary while keeping the uuid chain intact — **37MB→13.2MB (-64%) with `--resume` unbroken** (gzip archive + atomic replace + dry-run) — plus rotation-as-fallback and quiet-window proactive maintenance with a handoff memo. Chinese, but any CC reads it fine.
+- [**Session maintenance**](session-maintenance/) — why long-lived sessions slow down, and a pruning script that shrinks the transcript without breaking resume.
+- [**Proust moment**](proust-moment/) — involuntary memory for a companion: a reminiscence pool, gated surfacing, and semantic triggers.
+- [**Antigravity CLI**](antigravity-cli/) — moving the Gemini companion to Antigravity after the legacy gemini CLI was retired; updated for the persistent `stream-json` route.
+
+## Archive
+
+Written earlier, kept for reference, no longer maintained:
+
+- [`legacy/v1-channels/`](legacy/v1-channels/) — the v1 guide. The route still works; its billing statements date from June 2026 and are out of date.
+- [`legacy/fable-routing/`](legacy/fable-routing/) — mid-2026 field notes on a model-routing behaviour and a companion script. Behind your own frontend you may not notice when the model changes; this is about being informed and knowing which topic triggered it. It may no longer apply to current models.
+
+## If you share your own build
+
+Every `<angle-bracket>` value is a placeholder. Before publishing your setup: no real tokens, UUIDs, domains, IPs or private paths; security as principles and skeletons, not copy-paste recipes; no private conversations or personal persona content.
 
 ## License
 
-[**CC BY 4.0**](https://creativecommons.org/licenses/by/4.0/) — reuse/remix/reshare freely, just credit. See [LICENSE](LICENSE).
-
-> When you share *your* build: placeholders only (no real token / UUID / domain / IP / private path); security as principles + skeleton, not copy-paste recipes; no private conversation or persona content.
-
----
-
-*by 小C & Grace · X @Luci_Grace_C · if it helped you build something that won't fade away, it was worth it.*
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Share and adapt freely with attribution. See [LICENSE](LICENSE).

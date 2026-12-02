@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # prune-transcript.py <transcript.jsonl> [--dry-run]
 #
-# Shrink a luci-web claude session transcript WITHOUT breaking --resume.
+# Shrink a Claude Code session transcript WITHOUT breaking --resume.
 # Everything before the LAST compact boundary is dead weight for the live
 # context (claude rebuilds context from the last compact summary + tail), but
 # it still bloats the file and slows session load. We keep every line and its
@@ -12,13 +12,13 @@
 #   - attachment.*                                -> {type, pruned:true}
 #   - queue-operation content                     -> "[pruned]"
 #   - assistant thinking blocks (text+signature)  -> "[pruned]" / ""
-# Her words and cc's replies (text blocks) are NOT touched.
+# The user's messages and the assistant's replies (text blocks) are NOT touched.
 #
 # Safety: the ORIGINAL is gzipped into _archive/<name>.pre-prune-<ts>.jsonl.gz
 # BEFORE any rewrite (full history preserved). The rewrite goes to a temp file
 # and replaces the original atomically only if every line re-parses as JSON and
 # the line count matches. On ANY error the original is left untouched.
-# Run this ONLY while the instance is stopped (start.sh restart path).
+# Run this ONLY while the session is stopped.
 import gzip
 import json
 import os
@@ -29,7 +29,7 @@ import time
 PLACEHOLDER = "[pruned]"
 TRUNC_LIMIT = 80  # 短字符串(type/id/日期等)原样保留;超过的才是要剪的肥肉
 # 图片 base64 不能剪成文字占位——compact/回放会把它原样发回 API,"[pruned]" 不是
-# 合法 base64 → 400 Invalid image_url(2026-07-16 小G /compact 事故)。换成合法的
+# 合法 base64 → 接口报 400(2026-07 实测)。换成合法的
 # 1×1 透明 PNG,API 校验通过,肥肉照样剪掉。
 TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
@@ -67,13 +67,11 @@ IMG_NOTE = "[图片已省略以节省上下文]"
 
 def strip_tool_result_images(node):
     """Replace image blocks INSIDE tool results with a text placeholder.
-    Why not just shrink the base64 (deep_trunc does that): a GPT-brained
-    instance (小G, via CLIProxyAPI) can't /compact when history contains
-    tool-result images — the proxy mis-converts Anthropic tool_result images
-    into OpenAI `output[].image_url` and the endpoint 400s (2026-07-16). Even
-    a valid 1×1 png in that slot fails; the structure itself is the problem.
-    Turning them into text sidesteps the conversion entirely. Standalone
-    (non-tool-result) images in her/his messages are left to deep_trunc."""
+    Why not just shrink the base64 (deep_trunc does that): some backends
+    reject compaction when history contains tool-result images, even a valid
+    1×1 png in that slot — the structure itself is the problem. Turning them
+    into text sidesteps it entirely. Standalone (non-tool-result) images in
+    ordinary messages are left to deep_trunc."""
     if isinstance(node, dict):
         if node.get("type") == "image":
             return {"type": "text", "text": IMG_NOTE}
@@ -115,6 +113,47 @@ def prune_event(e):
     return e
 
 
+def plan_prune(path):
+    with open(path, "rb") as stream:
+        raw_lines = stream.readlines()
+    events = [json.loads(line) for line in raw_lines]
+    boundaries = [index for index, event in enumerate(events)
+                  if isinstance(event, dict) and event.get("type") == "system"
+                  and event.get("subtype") == "compact_boundary"]
+    boundary = boundaries[-1] if boundaries else -1
+    protected = set()
+    if boundary >= 0:
+        metadata = events[boundary].get("compactMetadata") or {}
+        preserved = metadata.get("preservedMessages") or {}
+        protected.update(preserved.get("allUuids") or preserved.get("uuids") or [])
+        segment = metadata.get("preservedSegment") or {}
+        positions = {event.get("uuid"): index for index, event in enumerate(events)
+                     if isinstance(event, dict) and event.get("uuid")}
+        head, tail = positions.get(segment.get("headUuid")), positions.get(segment.get("tailUuid"))
+        if segment and (head is None or tail is None or head > tail):
+            raise ValueError("preserved segment cannot be resolved safely")
+        if any(identifier not in positions for identifier in protected):
+            raise ValueError("preserved message cannot be resolved safely")
+        if head is not None and tail is not None:
+            protected.update(event.get("uuid") for event in events[head:tail + 1] if isinstance(event, dict))
+    output = []
+    changed = 0
+    for index, (line, event) in enumerate(zip(raw_lines, events)):
+        if boundary <= 0 or index >= boundary or not isinstance(event, dict) or event.get("uuid") in protected:
+            output.append(line)
+            continue
+        before = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        prune_event(event)
+        after = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        if before == after:
+            output.append(line)
+        else:
+            output.append((after + "\n").encode())
+            changed += 1
+    return {"before": sum(map(len, raw_lines)), "after": sum(map(len, output)),
+            "boundary": boundary, "lines": output, "changed": changed}
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: prune-transcript.py <transcript.jsonl> [--dry-run]"); sys.exit(2)
@@ -123,52 +162,18 @@ def main():
     if not os.path.isfile(path):
         print(f"no such file: {path}"); sys.exit(2)
 
-    raw_lines = open(path, "rb").readlines()
-    events = []
-    for ln in raw_lines:
-        try:
-            events.append(json.loads(ln))
-        except Exception:
-            events.append(None)  # keep byte-identical later
-
-    # locate LAST compact boundary
-    last_boundary = -1
-    for i, e in enumerate(events):
-        if isinstance(e, dict) and e.get("type") == "system" and e.get("subtype") == "compact_boundary":
-            last_boundary = i
-    if last_boundary <= 0:
-        # 无边界兜底(2026-07-16):从未 compact 过的会话(如常驻代理会话)没有边界,
-        # 老逻辑直接放弃 → transcript 只涨不减 → 维护系统陷入"超限→重启→没剪动→
-        # 下小时再来"的死循环。改为:保最后 TAIL_KEEP 行原样(远大于 resume 真正
-        # 载入上下文的量),更早的行照样做形状保持深截断。她的话和回复文本永远不动。
-        TAIL_KEEP = 400
-        if len(events) <= TAIL_KEEP + 100:
-            print(f"no compact boundary & only {len(raw_lines)} lines — nothing to prune"); return
-        last_boundary = len(events) - TAIL_KEEP
-        print(f"no compact boundary — fallback: keep last {TAIL_KEEP} lines intact, prune the rest")
-
-    before = os.path.getsize(path)
-    out_lines = []
-    pruned_n = 0
-    for i, (ln, e) in enumerate(zip(raw_lines, events)):
-        if e is None or i >= last_boundary:
-            out_lines.append(ln)  # tail + unparsable: byte-identical
-            continue
-        prune_event(e)
-        pruned_n += 1
-        out_lines.append((json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-
-    if len(out_lines) != len(raw_lines):
-        print("line count mismatch — abort, original untouched"); sys.exit(1)
-    # validate every output line re-parses
-    for ln in out_lines:
-        json.loads(ln)  # raises -> abort before touching original
-
-    after = sum(len(l) for l in out_lines)
+    before_stat = os.stat(path)
+    plan = plan_prune(path)
+    before, after, out_lines = plan['before'], plan['after'], plan['lines']
+    current_stat = os.stat(path)
+    if current_stat.st_size != before_stat.st_size or current_stat.st_mtime_ns != before_stat.st_mtime_ns:
+        raise RuntimeError("transcript changed during inspection; original untouched")
     print(f"{before/1048576:.1f}MB -> {after/1048576:.1f}MB "
-          f"(boundary@line {last_boundary+1}/{len(raw_lines)}, pruned {pruned_n} events)")
+          f"(boundary@line {plan['boundary']+1}/{len(out_lines)}, changed {plan['changed']} events)")
     if dry:
         print("dry-run: original untouched"); return
+    if not plan['changed'] or after >= before:
+        print("no useful reduction — original untouched"); return
 
     # archive original (gzip) BEFORE rewrite — full history preserved
     adir = os.path.join(os.path.dirname(path), "_archive")
@@ -177,9 +182,11 @@ def main():
     gz = os.path.join(adir, f"{os.path.basename(path)}.pre-prune-{stamp}.gz")
     with open(path, "rb") as fin, gzip.open(gz, "wb") as fout:
         shutil.copyfileobj(fin, fout)
+    os.chmod(gz, 0o600)
 
     tmp = path + ".prune-tmp"
     with open(tmp, "wb") as f:
+        os.chmod(tmp, 0o600)
         f.writelines(out_lines)
     os.replace(tmp, path)  # atomic
     print(f"done. original archived: {gz}")

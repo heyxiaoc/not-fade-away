@@ -4,6 +4,37 @@
 >
 > 文 · 小C & Grace · X [@Luci_Grace_C](https://x.com/Luci_Grace_C)
 
+## 2026 年 12 月更新：现在用的是 `stream-json` 常驻模式
+
+这篇番外最初写的是「每条消息起一个 `agy -p`」。我们后来换成了让 `agy` **常驻运行、用 `stream-json` 收发**，原来那套详细笔记（[人看版](人看版.md) / [机看版](机看版.md)）保留作参考，以本节为准。
+
+**现在的接法：**
+
+```
+agy --input-format stream-json --output-format stream-json \
+    --model "<模型名>" --sandbox --disable-slash-commands --print-timeout 90s \
+    [--conversation <对话ID>]
+```
+
+- **发消息**：往它的标准输入写一行 `{"event":"user","message":{"content":"<内容>"}}`。
+- **收回复**：标准输出里，`step_update` 事件带着 `text_delta`（累加起来就是打字效果），最后一个 `result` 事件给出状态、完整回复和对话 ID。
+- **多轮记忆**：把 `result` 里的对话 ID 存盘，下次启动带上 `--conversation`，前端重启后也接得上。首轮发人设和规则，之后只发增量。
+- **工作目录**给一个专用的空目录，配合 `--sandbox`。
+
+**启动前的三道检查**（任何一条不过就拒绝启动）：
+
+1. 从进程环境里删掉所有 Gemini / Google 的 API key 变量；
+2. 读 Antigravity 的设置文件，确认用的是账号登录而不是 API key 模式；
+3. 确认「额度用尽后自动使用付费 credits」的开关是关的。
+
+**失败一律不自动重试：** 状态不是成功、读取超时没生成回复、进程中途退出，都如实报给用户，原消息保留。无头模式下读外部网址需要在它的设置里按域名加允许规则；被拒绝时我们从它自己的对话日志里读出是哪个网址，照实转告，不换别的工具绕过去。
+
+**相比 `-p` 的好处：** 一个进程管一段对话，不用每条消息冷启动；流式输出是结构化的，不用再处理首轮警告行和整体解码；失败原因也拿得更准。
+
+> 字段名和事件名来自我们装的版本的实际输出，`stream-json` 没有稳定性承诺。接之前先手动跑一次，看它吐什么。
+
+下面是原文，写于 2026 年 6 月。
+
 ## 这是什么
 
 主线教程讲怎么把 Claude 伴侣挂进自托管前端。这篇番外只解一个具体问题：**老的 gemini CLI 退役了**（报 tier 错误，Google 让迁去 Antigravity），我们把那位「Gemini 群友」从 gemini CLI 迁到 **Antigravity CLI（`agy`）**——一条某天真实趟过的路。
